@@ -1,0 +1,2 @@
+settings: noise_ratio: 0.3, use_time: True, use_structure: True
+	best results: hits@[1, 5, 10] = [83.33, 89.62, 91.45], mrr = 0.862
