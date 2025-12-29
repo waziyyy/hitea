@@ -8,13 +8,17 @@ import argparse
 import os
 import time
 from typing import Dict, List, Tuple
+import requests
+from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 
 try:
     from SPARQLWrapper import SPARQLWrapper, JSON
     SPARQL_AVAILABLE = True
 except ImportError:
     SPARQL_AVAILABLE = False
-    print("警告：未安装SPARQLWrapper，无法执行Wikidata查询")
+    print("警告：未安装SPARQLWrapper，无法执行部分回退查询")
     print("安装命令：pip install SPARQLWrapper")
 
 
@@ -40,90 +44,150 @@ def extract_wikipedia_title(entity_name: str) -> str:
     - "United_States" -> "United_States"
     """
     if "wikipedia.org/wiki/" in entity_name:
-        return entity_name.split("/wiki/")[-1]
+        entity_name = entity_name.split("/wiki/")[-1]
     return entity_name
 
 
-def query_wikidata_qid(wikipedia_title: str) -> str:
+def resolve_redirect_title(entity_name: str) -> str:
     """
-    通过Wikipedia标题查询Wikidata QID
-
-    Args:
-        wikipedia_title: Wikipedia页面标题
-
-    Returns:
-        Wikidata QID (如 "Q22686") 或 None
+    若输入是URL，则尝试跟随HTTP重定向获取最终路径中的标题
     """
+    if not entity_name.startswith("http"):
+        return ""
+    try:
+        resp = requests.get(entity_name, allow_redirects=True, timeout=5)
+        resp.raise_for_status()
+        final_url = resp.url
+        path = urlparse(final_url).path  # /wiki/XXX
+        if "/wiki/" in path:
+            return path.split("/wiki/")[-1]
+        return path.strip("/")
+    except Exception:
+        return ""
+
+
+def candidate_titles(entity_name: str) -> List[str]:
+    """
+    生成一组候选Wikipedia标题，提升命中率
+    - 原始标题
+    - 将下划线替换为空格的标题
+    - 若是URL则尝试跟随重定向取最终标题
+    """
+    title = extract_wikipedia_title(entity_name)
+    titles = [title]
+
+    redirect_title = resolve_redirect_title(entity_name)
+    if redirect_title:
+        titles.append(redirect_title)
+
+    spaced_titles = []
+    for t in titles:
+        spaced = t.replace("_", " ")
+        if spaced != t:
+            spaced_titles.append(spaced)
+    titles.extend(spaced_titles)
+
+    # 去重保持顺序
+    seen = set()
+    uniq = []
+    for t in titles:
+        if t not in seen:
+            uniq.append(t)
+            seen.add(t)
+    return uniq
+
+
+def query_wikidata_qid_fast(title: str) -> str:
+    """
+    使用 Wikidata wbsearchentities API 搜索QID（比SPARQL更快）
+    """
+    url = "https://www.wikidata.org/w/api.php"
+    params = {
+        "action": "wbsearchentities",
+        "format": "json",
+        "language": "en",
+        "search": title,
+        "limit": 1
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=5)
+        resp.raise_for_status()
+        js = resp.json()
+        if js.get("search"):
+            return js["search"][0]["id"]
+    except Exception:
+        return None
+    return None
+
+
+def query_wikidata_qid(wikipedia_titles: List[str]) -> str:
+    """
+    通过Wikipedia标题查询Wikidata QID（先用 API，再回落 SPARQL）
+    """
+    # 优先用快速 API
+    for wikipedia_title in wikipedia_titles:
+        qid = query_wikidata_qid_fast(wikipedia_title)
+        if qid:
+            return qid
+
+    # 回落精确 SPARQL
+    if not SPARQL_AVAILABLE:
+        return None
     sparql = SPARQLWrapper("https://query.wikidata.org/sparql")
     sparql.setReturnFormat(JSON)
 
-    query = f"""
-    SELECT ?item WHERE {{
-      ?article schema:about ?item ;
-               schema:isPartOf <https://en.wikipedia.org/> ;
-               schema:name "{wikipedia_title}"@en .
-    }}
-    LIMIT 1
-    """
-
-    try:
-        sparql.setQuery(query)
-        results = sparql.query().convert()
-
-        if results["results"]["bindings"]:
-            qid_uri = results["results"]["bindings"][0]["item"]["value"]
-            qid = qid_uri.split("/")[-1]
-            return qid
-        return None
-    except Exception as e:
-        print(f"  查询QID失败: {wikipedia_title}, 错误: {e}")
-        return None
+    for wikipedia_title in wikipedia_titles:
+        query = f"""
+        SELECT ?item WHERE {{
+          ?article schema:about ?item ;
+                   schema:isPartOf <https://en.wikipedia.org/> ;
+                   schema:name "{wikipedia_title}"@en .
+        }}
+        LIMIT 1
+        """
+        try:
+            sparql.setQuery(query)
+            results = sparql.query().convert()
+            if results["results"]["bindings"]:
+                qid_uri = results["results"]["bindings"][0]["item"]["value"]
+                qid = qid_uri.split("/")[-1]
+                return qid
+        except Exception:
+            continue
+    return None
 
 
 def query_multilingual_labels(qid: str, languages: List[str] = ["zh", "ko"]) -> Dict[str, str]:
     """
-    通过QID查询多语言标签
-
-    Args:
-        qid: Wikidata QID (如 "Q22686")
-        languages: 目标语言列表
-
-    Returns:
-        {lang: label} 字典，如 {"zh": "唐纳德·特朗普", "ko": "도널드 트럼프"}
+    通过 Wikidata EntityData JSON 获取多语言标签（设置 UA 以避免 403）
     """
-    sparql = SPARQLWrapper("https://query.wikidata.org/sparql")
-    sparql.setReturnFormat(JSON)
-
-    lang_filters = " || ".join([f'LANG(?label) = "{lang}"' for lang in languages])
-
-    query = f"""
-    SELECT ?label WHERE {{
-      wd:{qid} rdfs:label ?label .
-      FILTER({lang_filters})
-    }}
-    """
-
+    url = f"https://www.wikidata.org/wiki/Special:EntityData/{qid}.json"
+    headers = {"User-Agent": "Simple-HHEA/1.0 (research; contact@example.com)"}
     try:
-        sparql.setQuery(query)
-        results = sparql.query().convert()
-
+        resp = requests.get(url, headers=headers, timeout=8)
+        resp.raise_for_status()
+        data = resp.json()
+        node = data.get("entities", {}).get(qid, {})
+        label_map = node.get("labels", {})
         labels = {}
-        for result in results["results"]["bindings"]:
-            label_value = result["label"]["value"]
-            label_lang = result["label"]["xml:lang"]
-            labels[label_lang] = label_value
-
+        for lang in languages:
+            if lang in label_map:
+                labels[lang] = label_map[lang]["value"]
         return labels
-    except Exception as e:
-        print(f"  查询标签失败: {qid}, 错误: {e}")
+    except Exception:
         return {}
 
 
 def enrich_entities_with_multilingual_names(
     entities: Dict[int, str],
+    qid_map: Dict[int, str],
     target_languages: List[str] = ["zh", "ko"],
     max_queries: int = None,
-    delay: float = 0.5
+    delay: float = 0.0,
+    workers: int = 16,
+    checkpoint_every: int = 500,
+    ckpt_path: str = None,
+    resume_from_ckpt: Dict = None
 ) -> Dict[int, Dict[str, str]]:
     """
     为实体添加多语言名称
@@ -137,44 +201,63 @@ def enrich_entities_with_multilingual_names(
     Returns:
         {entity_id: {lang: name}} 字典
     """
-    enriched = {}
     total = min(len(entities), max_queries) if max_queries else len(entities)
+    print(f"开始查询 {total} 个实体的多语言名称... (并行 {workers} 线程, delay={delay}s)")
 
-    print(f"开始查询 {total} 个实体的多语言名称...")
+    items = list(entities.items())
+    if max_queries:
+        items = items[:max_queries]
 
-    for idx, (eid, name) in enumerate(entities.items()):
-        if max_queries and idx >= max_queries:
-            break
+    # 初始化（支持从检查点恢复，保证键为 int）
+    enriched = {}
+    success = 0
+    fail = 0
+    processed = 0
+    if resume_from_ckpt:
+        enriched_raw = resume_from_ckpt.get("enriched", {})
+        enriched = {int(k): v for k, v in enriched_raw.items()}
+        success = resume_from_ckpt.get("success", 0)
+        fail = resume_from_ckpt.get("fail", 0)
+        processed = len(enriched)
 
-        if (idx + 1) % 10 == 0:
-            print(f"进度: {idx + 1}/{total}")
-
-        # 提取Wikipedia标题
-        wiki_title = extract_wikipedia_title(name)
-
-        # 查询QID
-        qid = query_wikidata_qid(wiki_title)
+    def worker(item):
+        eid, name = item
+        qid = qid_map.get(eid, None)
         if not qid:
-            print(f"  跳过: {name} (未找到QID)")
-            enriched[eid] = {"en": name}
-            time.sleep(delay)
-            continue
-
-        # 查询多语言标签
+            titles = candidate_titles(name)
+            qid = query_wikidata_qid(titles)
+        if not qid:
+            return eid, {"en": name}, False
         labels = query_multilingual_labels(qid, target_languages)
-        labels["en"] = name  # 保留英文原名
-        labels["qid"] = qid  # 保存QID以供后续使用
+        labels["en"] = name
+        labels["qid"] = qid
+        return eid, labels, True
 
-        enriched[eid] = labels
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(worker, item): idx for idx, item in enumerate(items)}
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            eid, labels, ok = fut.result()
+            enriched[eid] = labels
+            if ok:
+                success += 1
+            else:
+                fail += 1
+            processed += 1
+            if (idx + 1) % 200 == 0 or idx < 20:
+                status = "ok" if ok else "skip"
+                langs = ", ".join([f"{k}:{v[:15]}..." for k, v in labels.items() if k in target_languages])
+                print(f"{idx + 1}/{total} [{status}] {labels.get('en','')[:40]} -> {langs}")
+            if delay:
+                time.sleep(delay)
 
-        if labels:
-            langs = ", ".join([f"{k}: {v[:20]}..." if len(v) > 20 else f"{k}: {v}"
-                               for k, v in labels.items() if k != "qid"])
-            print(f"  ✓ {name[:30]}... -> {langs}")
+            # checkpoint
+            if ckpt_path and processed % checkpoint_every == 0:
+                with open(ckpt_path, "w", encoding="utf-8") as fw:
+                    json.dump({"enriched": enriched, "success": success, "fail": fail}, fw, ensure_ascii=False)
+                print(f"已写入检查点: {ckpt_path} (processed {processed})")
 
-        # 避免Wikidata限流
-        time.sleep(delay)
-
+    print(f"完成: 成功 {success}, 跳过 {fail}")
     return enriched
 
 
@@ -229,8 +312,18 @@ def main():
                         help='目标语言，逗号分隔 (如 zh,ko,ja)')
     parser.add_argument('--max_queries', type=int, default=None,
                         help='最大查询数量（用于测试）')
-    parser.add_argument('--delay', type=float, default=0.5,
-                        help='查询间隔（秒），避免限流')
+    parser.add_argument('--delay', type=float, default=0.0,
+                        help='查询间隔（秒），默认0以提速')
+    parser.add_argument('--workers', type=int, default=16,
+                        help='并行线程数 (默认16)')
+    parser.add_argument('--checkpoint_every', type=int, default=500,
+                        help='每处理多少条写一次检查点')
+    parser.add_argument('--checkpoint', type=str, default='multilingual_ckpt.json',
+                        help='检查点文件路径')
+    parser.add_argument('--resume', action='store_true',
+                        help='从checkpoint恢复已处理的enriched结果继续跑')
+    parser.add_argument('--qid_file', type=str, default=None,
+                        help='可选：提供已有的QID文件（格式 ent_id\\tQxxxx），可跳过QID查询')
 
     args = parser.parse_args()
 
@@ -246,15 +339,37 @@ def main():
         return
 
     entities = load_entities(ent_file)
+    # 读取已有QID（如有）
+    qid_file = args.qid_file or os.path.join(args.data, f"ent_ids_{args.kg}_qids")
+    qid_map = {}
+    if os.path.exists(qid_file):
+        with open(qid_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                parts = line.strip().split('\t')
+                if len(parts) >= 2 and parts[1]:
+                    qid_map[int(parts[0])] = parts[1]
+        print(f"读取到 {len(qid_map)} 条现有QID (来源: {qid_file})")
     print(f"加载 {len(entities)} 个实体")
 
     # 查询多语言名称
     target_languages = args.languages.split(',')
+    # 如果需要恢复
+    resume_obj = None
+    if args.resume and os.path.exists(args.checkpoint):
+        with open(args.checkpoint, "r", encoding="utf-8") as fr:
+            resume_obj = json.load(fr)
+        print(f"从检查点恢复: {args.checkpoint} (包含 {len(resume_obj.get('enriched', {}))} 条)")
+
     enriched = enrich_entities_with_multilingual_names(
         entities,
+        qid_map,
         target_languages=target_languages,
         max_queries=args.max_queries,
-        delay=args.delay
+        delay=args.delay,
+        workers=args.workers,
+        checkpoint_every=args.checkpoint_every,
+        ckpt_path=args.checkpoint,
+        resume_from_ckpt=resume_obj
     )
 
     # 保存结果

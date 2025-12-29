@@ -63,3 +63,43 @@ venv.bak/
 # Cache
 .cache/
 *.cache
+
+# Checkpoints
+checkpoint/
+checkpoints/
+
+# Logs and experiment logs
+exp_logs/
+*.log
+
+# Analysis files (temporary analysis scripts and reports)
+analyze_*.py
+*_analysis.json
+*_analysis_report.md
+*_analysis.md
+error_reasons_analysis.json
+gat_training_error_analysis*.json
+real_error_analysis.json
+training_analysis_report.md
+
+# Documentation (keep only core docs: README.md, QUICKSTART.md, DEVELOPMENT_GUIDE.md, IMPLEMENTATION_SUMMARY.md)
+*.md
+!README.md
+!QUICKSTART.md
+!DEVELOPMENT_GUIDE.md
+!IMPLEMENTATION_SUMMARY.md
+!feature_perprocessing/README.md
+!scripts/README*.md
+
+# Backup directories
+backup/
+
+# Result files (keep structure but exclude content)
+result/*.txt
+result/*.json
+result/*.png
+result/*.md
+!result/.gitkeep
+
+# Shell scripts for training (keep main run_exp.sh)
+TRAIN_*.sh

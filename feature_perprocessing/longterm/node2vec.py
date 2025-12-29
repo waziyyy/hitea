@@ -116,7 +116,7 @@ def alias_setup(probs):
     '''
     K = len(probs)
     q = np.zeros(K)
-    J = np.zeros(K, dtype=np.int)
+    J = np.zeros(K, dtype=np.int64)  # 修复：np.int 在新版NumPy中已废弃
 
     smaller = []
     larger = []

@@ -12,7 +12,7 @@ do
     python process_name_embedding.py --data $lang
 
     echo "### get deepwalk embeddings: preprocess for $lang"
-    python feature_perprocessing/preprocess.py --l $lang
+    python feature_perprocessing/preproccess.py --l $lang
     echo "### get deepwalk embeddings: get longterm.vec for $lang"
     python feature_perprocessing/longterm/main.py --input "data/$lang/deepwalk.data" --output "data/$lang/longterm.vec" --node2rel "data/$lang/node2rel" --q 0.7
     echo "### get deepwalk embeddings: save deepwalk embeddings for $lang"

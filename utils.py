@@ -1,5 +1,6 @@
 import os
 import random
+import json
 import numpy as np
 from tqdm import tqdm
 
@@ -151,12 +152,50 @@ def load_triples(file_path, reverse=True):
 
 
 def load_alignments(file_path):
+    # #region agent log: debug load_alignments
+    def _agent_log(hypothesis_id, location, message, data):
+        payload = {
+            "sessionId": "debug-session",
+            "runId": "pre-fix-1",
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data,
+            "timestamp": int(__import__("time").time() * 1000),
+        }
+        try:
+            with open("/home/pr416/wz_workspace/lab/.cursor/debug.log", "a", encoding="utf-8") as _fw:
+                _fw.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+    # #endregion
+
+    # #region agent log: function entry
+    _agent_log("H_common", "utils.py:load_alignments:entry", "load_alignments called", {"file_path": file_path})
+    # #endregion
+
     alignments = []
     with open(file_path, "r", encoding="utf-8") as fr:
         for line in tqdm(fr.readlines(), desc="load alignments"):
-            if line:
-                e1, e2 = [int(e) for e in line.strip().split("\t")]
-                alignments.append([e1, e2])
+            if not line:
+                continue
+            parts = line.strip().split("\t")
+            if len(parts) != 2:
+                # #region agent log: malformed line
+                _agent_log("H_len_mismatch", "utils.py:load_alignments:line_parse", "unexpected column count", {"raw_line": line.strip(), "len_parts": len(parts)})
+                # #endregion
+                continue
+            try:
+                e1, e2 = int(parts[0]), int(parts[1])
+            except Exception as ex:
+                # #region agent log: parse failure
+                _agent_log("H_parse_error", "utils.py:load_alignments:parse_fail", "failed to parse alignment line", {"raw_line": line.strip(), "error": str(ex), "len_parts": len(parts)})
+                # #endregion
+                continue
+            alignments.append([e1, e2])
+    # #region agent log: function exit
+    _agent_log("H_common", "utils.py:load_alignments:exit", "loaded alignments", {"file_path": file_path, "count": len(alignments)})
+    # #endregion
     return np.array(alignments)
 
 
