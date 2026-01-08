@@ -6,8 +6,16 @@ import numpy as np
 import torch
 import torch.nn as nn
 from tqdm import tqdm
+
 '''
+默认运行参数（已设置为默认值，可直接运行）：
+python scripts/train_semantic_gat.py --data icews_wiki --name_model albert-base-v2
+
+完整参数示例（所有参数已设置为默认值）：
 python scripts/train_semantic_gat.py   --data icews_wiki   --device cuda:0   --epochs 40   --lr 0.001   --batch_size 256   --tau 0.07   --heads 2   --hidden_dim 64   --dropout 0.1   --eval_interval 5   --conv_type transformer   --neighbor_hops 1   --name_model albert-base-v2   --name_language en   --wd 0.0   --use_amp   --gradient_accumulation_steps 16   --use_directed   --monitor_memory   --eval_languages en --self_loop --save_checkpoint --remove_url_prefix
+
+如需禁用某些默认启用的选项，可使用对应的 --no_* 参数，例如：
+python scripts/train_semantic_gat.py --data icews_wiki --name_model albert-base-v2 --no_use_amp --no_self_loop
 '''
 try:
     from torch_geometric.nn import GATConv, GATv2Conv, TransformerConv, GatedGraphConv
@@ -30,21 +38,54 @@ except ImportError as exc:
         "Please ensure CSLS_.py is in the project root directory."
     ) from exc
 
+# 导入Time2Vec和load_ent_time_matrix（用于时序信息融合，可选）
+try:
+    from model import Time2Vec
+    from utils import load_ent_time_matrix
+    TIME_MODULES_AVAILABLE = True
+except ImportError:
+    # 如果不使用时序功能，这些模块不是必需的
+    TIME_MODULES_AVAILABLE = False
+    Time2Vec = None
+    load_ent_time_matrix = None
+
 
 def _safe_model_tag(model_name: str) -> str:
     """将模型名转换为适合文件名的短标签（与 process_name_embedding.py 保持一致）"""
     return model_name.replace("/", "-").replace(":", "-")
 
 
-def load_name_embeddings(data_dir, dim=64, model_name=None, language="en", remove_url_prefix=False):
+def noise_name_emb(name_emb, noise_ratio, emb_size=64):
+    """
+    对名称嵌入应用掩码噪声（与 main_SimpleHHEA.py 保持一致）
+    
+    Args:
+        name_emb: 名称嵌入矩阵 [num_entities, emb_dim]
+        noise_ratio: 噪声比例（0-1之间），表示要掩码的维度比例
+        emb_size: 嵌入维度（默认64）
+    
+    Returns:
+        name_emb: 掩码后的名称嵌入
+    """
+    import random
+    sample_list = [i for i in range(emb_size)]
+    mask_id = random.sample(sample_list, int(emb_size * noise_ratio))
+    name_emb[:, mask_id] = 0
+    return name_emb
+
+
+def load_name_embeddings(data_dir, dim=64, model_name=None, language="en", remove_url_prefix=False, add_noise=False, noise_ratio=0.3, use_whitened_emb=True):
     """
     加载名称嵌入，必须指定 model_name（与 process_name_embedding.py 的 --model 一致）。
     
-    文件命名格式：ent_1_emb_<dim>_<model_tag>[_noprefix][_<lang>].txt
+    参数:
+        use_whitened_emb: 是否使用白化降维后的嵌入（True=64维白化后，False=768维原始）
+    
+    文件命名格式（白化后）: ent_1_emb_<dim>_<model_tag>[_noprefix][_<lang>].txt
+    文件命名格式（原始）:   ent_1_emb_<model_tag>[_noprefix][_<lang>].txt
     例如:
-      model_name=albert-base-v2, language=en, remove_url_prefix=False -> ent_1_emb_64_albert-base-v2.txt
-      model_name=albert-base-v2, language=en, remove_url_prefix=True  -> ent_1_emb_64_albert-base-v2_noprefix.txt
-      model_name=BAAI/bge-m3, language=zh, remove_url_prefix=False   -> ent_1_emb_64_BAAI-bge-m3_zh.txt
+      use_whitened_emb=True:  ent_1_emb_64_albert-base-v2_noprefix.txt  (白化降维后64维)
+      use_whitened_emb=False: ent_1_emb_albert-base-v2_noprefix.txt     (原始768维)
     
     注意：process_name_embedding.py 现在只生成带模型标签的文件，不再生成默认文件。
     """
@@ -52,13 +93,19 @@ def load_name_embeddings(data_dir, dim=64, model_name=None, language="en", remov
         raise ValueError("必须指定 model_name 参数，用于加载对应模型的名称嵌入。"
                          "请使用与 process_name_embedding.py 的 --model 一致的模型名称。")
     
-    # 文件名前缀
-    base_1 = f"ent_1_emb_{dim}"
-    base_2 = f"ent_2_emb_{dim}"
     # 模型后缀（必须指定）
     tag = _safe_model_tag(model_name)
-    base_1 += f"_{tag}"
-    base_2 += f"_{tag}"
+    
+    # 根据是否使用白化选择文件名
+    if use_whitened_emb:
+        # 使用白化降维后的文件（包含维度）
+        base_1 = f"ent_1_emb_{dim}_{tag}"
+        base_2 = f"ent_2_emb_{dim}_{tag}"
+    else:
+        # 使用原始768维文件（不包含维度）
+        base_1 = f"ent_1_emb_{tag}"
+        base_2 = f"ent_2_emb_{tag}"
+    
     # URL前缀标识（如果去除URL前缀）
     if remove_url_prefix:
         base_1 += "_noprefix"
@@ -72,14 +119,23 @@ def load_name_embeddings(data_dir, dim=64, model_name=None, language="en", remov
     name_2 = os.path.join(data_dir, base_2 + ".txt")
     if not (os.path.exists(name_1) and os.path.exists(name_2)):
         prefix_info = "（去除URL前缀）" if remove_url_prefix else ""
+        emb_type = "白化降维后" if use_whitened_emb else "原始"
         raise FileNotFoundError(
             f"Name embeddings not found: {name_1} or {name_2}. "
-            f"请确认已用 process_name_embedding.py 生成相应模型({model_name})与语言({language})的名称向量{prefix_info}。"
+            f"请确认已用 process_name_embedding.py 生成相应模型({model_name})与语言({language})的{emb_type}名称向量{prefix_info}。"
         )
     kg1_name = np.loadtxt(name_1)
     kg2_name = np.loadtxt(name_2)
     name_emb = np.array(kg1_name.tolist() + kg2_name.tolist(), dtype=np.float32)
-    print(f"[name_emb] loaded from {os.path.basename(name_1)}, {os.path.basename(name_2)}, shape={name_emb.shape}")
+    actual_dim = name_emb.shape[1]
+    emb_type = "白化降维后" if use_whitened_emb else "原始"
+    print(f"[name_emb] loaded from {os.path.basename(name_1)}, {os.path.basename(name_2)}, shape={name_emb.shape} ({emb_type})")
+    
+    # 应用掩码噪声（如果启用）
+    if add_noise:
+        name_emb = noise_name_emb(name_emb, noise_ratio, emb_size=actual_dim)
+        print(f"[name_emb] 已应用掩码噪声，噪声比例: {noise_ratio:.2%} (掩码维度: {int(actual_dim * noise_ratio)}/{actual_dim})")
+    
     return name_emb
 
 
@@ -260,6 +316,9 @@ class GraphEncoder(nn.Module):
         gate_hidden_dim: int = None,
         use_edge_attr: bool = False,
         edge_attr_dim: int = 32,
+        use_time: bool = False,
+        time_weight: float = 0.1,
+        fusion_type: str = "weighted",  # 新增：特征融合方式 weighted/gated/concat
     ):
         super().__init__()
         self.conv_type = conv_type
@@ -268,6 +327,10 @@ class GraphEncoder(nn.Module):
         self.act = nn.ELU()
         self.use_gau_gate = use_gau_gate
         self.use_edge_attr = use_edge_attr
+        # 时序信息融合
+        self.use_time = use_time
+        self.time_weight = time_weight
+        self.fusion_type = fusion_type  # weighted/gated/concat
 
         if conv_type == "gat":
             # GAT 不支持 edge_attr，如果指定使用边特征则报错
@@ -331,7 +394,54 @@ class GraphEncoder(nn.Module):
 
         self.out_proj = nn.Linear(conv_out_dim, out_dim)
 
-    def forward(self, x, edge_index, edge_attr=None):
+        # 时序信息融合相关层（如果启用）
+        if self.use_time:
+            # Time2Vec编码器
+            self.time2vec = Time2Vec(hidden_dim=32)
+            # 初始化 Time2Vec 的权重为更小的值，避免数值溢出
+            for param in self.time2vec.parameters():
+                if param.dim() > 1:
+                    nn.init.xavier_uniform_(param, gain=0.1)  # 使用较小的 gain
+                else:
+                    nn.init.uniform_(param, -0.01, 0.01)  # 偏置使用很小的值
+            
+            # 时间特征投影层：将Time2Vec输出投影到out_dim
+            self.fc_time_0 = nn.Linear(32, 32)
+            self.fc_time = nn.Linear(32, out_dim)
+            # 初始化投影层权重
+            nn.init.xavier_uniform_(self.fc_time_0.weight, gain=0.1)
+            nn.init.zeros_(self.fc_time_0.bias)
+            nn.init.xavier_uniform_(self.fc_time.weight, gain=0.1)
+            nn.init.zeros_(self.fc_time.bias)
+            
+            # 根据融合方式初始化不同的层
+            if self.fusion_type == "gated":
+                # 门控融合：使用门控网络动态决定权重
+                self.gate_network = nn.Sequential(
+                    nn.Linear(out_dim * 2, out_dim),  # [h_struct; h_time] -> gate_hidden
+                    nn.Sigmoid()
+                )
+                nn.init.xavier_uniform_(self.gate_network[0].weight, gain=0.1)
+                nn.init.zeros_(self.gate_network[0].bias)
+            elif self.fusion_type == "concat":
+                # 拼接融合：拼接后通过MLP
+                self.fusion_mlp = nn.Sequential(
+                    nn.Linear(out_dim * 2, out_dim),  # [h_struct; h_time] -> out_dim
+                    nn.ReLU(),
+                    nn.Linear(out_dim, out_dim)
+                )
+                for layer in self.fusion_mlp:
+                    if isinstance(layer, nn.Linear):
+                        nn.init.xavier_uniform_(layer.weight, gain=0.1)
+                        nn.init.zeros_(layer.bias)
+        else:
+            self.time2vec = None
+            self.fc_time_0 = None
+            self.fc_time = None
+            self.gate_network = None
+            self.fusion_mlp = None
+
+    def forward(self, x, edge_index, edge_attr=None, time_emb=None, time_span_index=None):
         # 基础注意力卷积
         if self.use_edge_attr and edge_attr is not None:
             # 如果 edge_attr 是稀疏存储（字典），动态构建完整张量
@@ -386,26 +496,292 @@ class GraphEncoder(nn.Module):
 
         h = self.act(h)
         h = self.dropout(h)
-        h = self.out_proj(h)
+        h_struct = self.out_proj(h)  # GNN输出：融合了name和struct的特征
         # 当启用 GAU 并且 residual=True 时，残差信息已经在 GAU 中融合，这里不再额外相加
         if self.residual and (not self.use_gau_gate):
-            h = h + x
-        return h
+            h_struct = h_struct + x
+        
+        # 时序信息融合
+        if self.use_time and time_emb is not None and self.time2vec is not None:
+            # 数值稳定性检查：确保输入不包含 NaN 或 Inf
+            if torch.isnan(h_struct).any() or torch.isinf(h_struct).any():
+                print("[警告] h_struct 包含 NaN 或 Inf，跳过时序融合")
+                return h_struct
+            
+            # 处理时间嵌入：使用Time2Vec编码
+            time_span_feature = self.time2vec(time_span_index)  # [time_span, 32]
+            
+            # 检查 Time2Vec 输出
+            if torch.isnan(time_span_feature).any() or torch.isinf(time_span_feature).any():
+                print("[警告] time_span_feature 包含 NaN 或 Inf，跳过时序融合")
+                return h_struct
+            
+            # 限制 time_span_feature 的值范围，避免数值溢出
+            time_span_feature = torch.clamp(time_span_feature, min=-10.0, max=10.0)
+            
+            # 检查时间嵌入矩阵
+            if torch.isnan(time_emb).any() or torch.isinf(time_emb).any():
+                print("[警告] time_emb 包含 NaN 或 Inf，跳过时序融合")
+                return h_struct
+            
+            time_span = time_span_index.size(0)
+            # 使用更安全的计算方式：限制输入值范围，避免矩阵乘法溢出
+            # 时间嵌入通常是非负的（0-10范围），归一化到 [0, 1] 范围
+            time_emb_max = time_emb.max().item()
+            time_emb_min = time_emb.min().item()
+            if time_emb_max > time_emb_min:
+                # 归一化到 [0, 1]
+                time_emb_normalized = (time_emb - time_emb_min) / (time_emb_max - time_emb_min + 1e-8)
+            else:
+                time_emb_normalized = time_emb
+            # 进一步限制到合理范围，避免数值溢出
+            time_emb_clamped = torch.clamp(time_emb_normalized, min=0.0, max=1.0)
+            
+            # 分块计算矩阵乘法，避免一次性计算导致溢出
+            # 使用更安全的计算：先归一化，再计算，最后再归一化
+            try:
+                # 方法1：直接矩阵乘法（如果维度合理）
+                if time_emb_clamped.size(0) * time_span_feature.size(1) < 1e6:
+                    ent_time_feature = torch.mm(time_emb_clamped, time_span_feature) / time_span  # [num_nodes, 32]
+                else:
+                    # 方法2：分块计算（对于大矩阵）
+                    chunk_size = 1000
+                    ent_time_feature_list = []
+                    for i in range(0, time_emb_clamped.size(0), chunk_size):
+                        chunk = time_emb_clamped[i:i+chunk_size]
+                        chunk_result = torch.mm(chunk, time_span_feature) / time_span
+                        ent_time_feature_list.append(chunk_result)
+                    ent_time_feature = torch.cat(ent_time_feature_list, dim=0)
+                
+                # 限制结果范围，避免后续计算溢出
+                ent_time_feature = torch.clamp(ent_time_feature, min=-10.0, max=10.0)
+            except RuntimeError as e:
+                print(f"[错误] 矩阵乘法失败: {e}，跳过时序融合")
+                return h_struct
+            
+            # 检查中间结果
+            if torch.isnan(ent_time_feature).any() or torch.isinf(ent_time_feature).any():
+                print("[警告] ent_time_feature 计算后包含 NaN 或 Inf，跳过时序融合")
+                # 打印调试信息
+                print(f"  - time_emb 统计: min={time_emb.min().item():.4f}, max={time_emb.max().item():.4f}, mean={time_emb.mean().item():.4f}")
+                print(f"  - time_span_feature 统计: min={time_span_feature.min().item():.4f}, max={time_span_feature.max().item():.4f}, mean={time_span_feature.mean().item():.4f}")
+                return h_struct
+            
+            # 应用激活函数和投影
+            ent_time_feature = self.fc_time_0(ent_time_feature)
+            ent_time_feature = torch.clamp(ent_time_feature, min=-10.0, max=10.0)  # 限制中间值范围
+            ent_time_feature = self.fc_time(ent_time_feature)  # [num_nodes, out_dim]
+            
+            # 检查最终时间特征
+            if torch.isnan(ent_time_feature).any() or torch.isinf(ent_time_feature).any():
+                print("[警告] ent_time_feature 最终结果包含 NaN 或 Inf，跳过时序融合")
+                return h_struct
+            
+            # 根据融合方式选择不同的融合策略
+            if self.fusion_type == "weighted":
+                # 加权融合：final_output = (1 - time_weight) * struct_output + time_weight * time_feature
+                time_weight = torch.clamp(torch.tensor(self.time_weight, device=h_struct.device), min=0.0, max=1.0)
+                h_final = (1 - time_weight) * h_struct + time_weight * ent_time_feature
+            elif self.fusion_type == "gated":
+                # 门控融合：使用门控网络动态决定权重
+                # 拼接两个特征
+                h_concat = torch.cat([h_struct, ent_time_feature], dim=-1)  # [num_nodes, out_dim*2]
+                # 计算门控权重
+                gate = self.gate_network(h_concat)  # [num_nodes, out_dim]
+                # 门控融合：gate * h_struct + (1 - gate) * ent_time_feature
+                h_final = gate * h_struct + (1 - gate) * ent_time_feature
+            elif self.fusion_type == "concat":
+                # 拼接融合：拼接后通过MLP
+                h_concat = torch.cat([h_struct, ent_time_feature], dim=-1)  # [num_nodes, out_dim*2]
+                h_final = self.fusion_mlp(h_concat)  # [num_nodes, out_dim]
+            else:
+                # 默认使用加权融合
+                time_weight = torch.clamp(torch.tensor(self.time_weight, device=h_struct.device), min=0.0, max=1.0)
+                h_final = (1 - time_weight) * h_struct + time_weight * ent_time_feature
+            
+            # 最终检查
+            if torch.isnan(h_final).any() or torch.isinf(h_final).any():
+                print("[警告] h_final 包含 NaN 或 Inf，返回 h_struct")
+                return h_struct
+            
+            return h_final
+        else:
+            return h_struct
+
+
+def l1_distance(ll, rr):
+    """L1距离（用于triplet loss）"""
+    return torch.sum(torch.abs(ll - rr), dim=-1)
+
+
+def triplet_loss(l, r, fl, fr, gamma=1.0):
+    """
+    Triplet loss（参考 main_SimpleHHEA.py）
+    
+    Args:
+        l: 左实体特征 [batch_size, emb_dim]
+        r: 右实体特征 [batch_size, emb_dim]
+        fl: 左实体负样本特征 [batch_size, emb_dim]
+        fr: 右实体负样本特征 [batch_size, emb_dim]
+        gamma: margin参数（默认1.0）
+    
+    Returns:
+        loss: Triplet损失值
+    """
+    batch_size = l.size(0)
+    
+    # 数值稳定性检查
+    if torch.isnan(l).any() or torch.isinf(l).any():
+        raise ValueError(f"输入 l 包含 NaN 或 Inf")
+    if torch.isnan(r).any() or torch.isinf(r).any():
+        raise ValueError(f"输入 r 包含 NaN 或 Inf")
+    
+    # 计算损失：max(0, gamma + d(l, r) - d(l, fr)) + max(0, gamma + d(l, r) - d(fl, r))
+    loss = torch.sum(nn.ReLU()(gamma + l1_distance(l, r) - l1_distance(l, fr)) + 
+                     nn.ReLU()(gamma + l1_distance(l, r) - l1_distance(fl, r))) / batch_size
+    
+    if torch.isnan(loss) or torch.isinf(loss):
+        raise ValueError(f"Triplet loss 为 NaN 或 Inf: {loss.item()}")
+    
+    return loss
+
+
+def soft_infonce_loss(l, r, tau=0.07, prior_sim=None, soft_weight_alpha=1.3, soft_weight_beta=0.7):
+    """
+    Soft-InfoNCE损失（参考 main_SimpleHHEA.py，简化版：只支持standard模式）
+    
+    Args:
+        l: 左实体特征 [batch_size, emb_dim]
+        r: 右实体特征 [batch_size, emb_dim]
+        tau: 温度参数
+        prior_sim: 先验相似度矩阵 [batch_size, batch_size]，如果为None则退化为标准InfoNCE
+        soft_weight_alpha: 权重计算超参数α（默认1.3）
+        soft_weight_beta: 权重计算超参数β（默认0.7）
+    
+    Returns:
+        loss: Soft-InfoNCE损失值
+    """
+    batch_size = l.size(0)
+    
+    # 数值稳定性检查
+    if torch.isnan(l).any() or torch.isinf(l).any():
+        raise ValueError(f"输入 l 包含 NaN 或 Inf")
+    if torch.isnan(r).any() or torch.isinf(r).any():
+        raise ValueError(f"输入 r 包含 NaN 或 Inf")
+    
+    # L2归一化
+    l = torch.nn.functional.normalize(l, p=2, dim=1, eps=1e-8)
+    r = torch.nn.functional.normalize(r, p=2, dim=1, eps=1e-8)
+    
+    # 计算相似度矩阵
+    tau = max(tau, 1e-8)
+    sim_matrix = torch.mm(l, r.t()) / tau
+    sim_matrix = torch.clamp(sim_matrix, min=-50.0, max=50.0)
+    
+    labels = torch.arange(batch_size, device=l.device)
+    
+    if prior_sim is not None:
+        # Soft-InfoNCE: 使用先验相似度作为权重
+        mask = torch.eye(batch_size, device=l.device, dtype=torch.bool)
+        alpha = soft_weight_alpha
+        beta = soft_weight_beta
+        N = batch_size
+        
+        # 1. 将先验相似度归一化到[0,1]范围
+        prior_sim_min = prior_sim.min(dim=1, keepdim=True)[0]
+        prior_sim_max = prior_sim.max(dim=1, keepdim=True)[0]
+        prior_sim_range = torch.clamp(prior_sim_max - prior_sim_min, min=1e-8)
+        prior_sim_normalized = (prior_sim - prior_sim_min) / prior_sim_range
+        
+        # 2. 对每个查询，归一化负例相似度使其和为1
+        prior_sim_neg = prior_sim_normalized.clone()
+        prior_sim_neg[mask] = 0
+        neg_sum = torch.clamp(prior_sim_neg.sum(dim=1, keepdim=True), min=1e-8)
+        prior_sim_neg_normalized = prior_sim_neg / neg_sum
+        
+        # 3. 计算权重：w_{ij} = (β - α * sim_{ij}) / (β - α/(N-1))
+        numerator = beta - alpha * prior_sim_neg_normalized
+        denominator = beta - alpha / (N - 1)
+        weights = numerator / denominator
+        weights = weights * (~mask).float() + mask.float()
+        
+        # l->r方向
+        pos_sim_l2r = torch.diag(sim_matrix)
+        exp_sim_l2r = torch.exp(sim_matrix)
+        pos_exp_l2r = torch.diag(exp_sim_l2r)
+        weighted_exp_sim_l2r = weights * exp_sim_l2r
+        neg_weighted_sum_l2r = torch.sum(weighted_exp_sim_l2r * (1 - mask.float()), dim=1)
+        denominator_l2r = pos_exp_l2r + neg_weighted_sum_l2r
+        loss_l2r = -pos_sim_l2r + torch.log(denominator_l2r + 1e-8)
+        loss_l2r = torch.mean(loss_l2r)
+        
+        # r->l方向
+        pos_sim_r2l = torch.diag(sim_matrix.t())
+        exp_sim_r2l = torch.exp(sim_matrix.t())
+        pos_exp_r2l = torch.diag(exp_sim_r2l)
+        weighted_exp_sim_r2l = weights.t() * exp_sim_r2l
+        neg_weighted_sum_r2l = torch.sum(weighted_exp_sim_r2l * (1 - mask.float()), dim=1)
+        denominator_r2l = pos_exp_r2l + neg_weighted_sum_r2l
+        loss_r2l = -pos_sim_r2l + torch.log(denominator_r2l + 1e-8)
+        loss_r2l = torch.mean(loss_r2l)
+        
+        return (loss_l2r + loss_r2l) / 2
+    else:
+        # 如果没有提供先验相似度，退化为标准InfoNCE
+        return infonce_loss(l, r, tau)
 
 
 def infonce_loss(l, r, tau=0.07):
     batch_size = l.size(0)
-    l = torch.nn.functional.normalize(l, p=2, dim=1)
-    r = torch.nn.functional.normalize(r, p=2, dim=1)
+    
+    # 数值稳定性检查：确保输入不包含 NaN 或 Inf
+    if torch.isnan(l).any() or torch.isinf(l).any():
+        raise ValueError(f"输入 l 包含 NaN 或 Inf: NaN={torch.isnan(l).sum().item()}, Inf={torch.isinf(l).sum().item()}")
+    if torch.isnan(r).any() or torch.isinf(r).any():
+        raise ValueError(f"输入 r 包含 NaN 或 Inf: NaN={torch.isnan(r).sum().item()}, Inf={torch.isinf(r).sum().item()}")
+    
+    # 限制输入值范围，避免数值溢出
+    l = torch.clamp(l, min=-10.0, max=10.0)
+    r = torch.clamp(r, min=-10.0, max=10.0)
+    
+    # 确保 tau 不为零且为正数
+    tau = max(tau, 1e-8)
+    
+    l = torch.nn.functional.normalize(l, p=2, dim=1, eps=1e-8)
+    r = torch.nn.functional.normalize(r, p=2, dim=1, eps=1e-8)
+    
+    # 检查归一化后的结果
+    if torch.isnan(l).any() or torch.isinf(l).any():
+        raise ValueError(f"归一化后 l 包含 NaN 或 Inf")
+    if torch.isnan(r).any() or torch.isinf(r).any():
+        raise ValueError(f"归一化后 r 包含 NaN 或 Inf")
+    
     sim = torch.mm(l, r.t()) / tau
+    
+    # 限制相似度矩阵的值范围，避免数值溢出
+    sim = torch.clamp(sim, min=-50.0, max=50.0)
+    
     labels = torch.arange(batch_size, device=l.device)
     loss_l2r = torch.nn.functional.cross_entropy(sim, labels)
     loss_r2l = torch.nn.functional.cross_entropy(sim.t(), labels)
-    return (loss_l2r + loss_r2l) / 2
+    
+    # 检查 loss 是否为 NaN 或 Inf
+    if torch.isnan(loss_l2r) or torch.isinf(loss_l2r):
+        raise ValueError(f"loss_l2r 为 NaN 或 Inf: {loss_l2r.item()}")
+    if torch.isnan(loss_r2l) or torch.isinf(loss_r2l):
+        raise ValueError(f"loss_r2l 为 NaN 或 Inf: {loss_r2l.item()}")
+    
+    final_loss = (loss_l2r + loss_r2l) / 2
+    
+    if torch.isnan(final_loss) or torch.isinf(final_loss):
+        raise ValueError(f"最终 loss 为 NaN 或 Inf: {final_loss.item()}")
+    
+    return final_loss
 
 
 def evaluate(model, x, edge_index, dev_pairs, device, hit_k=[1, 5, 10], 
-             eval_languages=None, data_dir=None, name_model=None, original_x=None, edge_attr=None, use_amp=False, remove_url_prefix=False, candidate_mode="restricted", num_ent_kg1=None, csls=10, num_threads=1):
+             eval_languages=None, data_dir=None, name_model=None, original_x=None, edge_attr=None, use_amp=False, remove_url_prefix=False, candidate_mode="restricted", num_ent_kg1=None, csls=10, num_threads=1,
+             use_time=False, ent_time_emb_tensor=None, time_span_index=None, name_emb_dim=64, add_noise=False, noise_ratio=0.3):
     """
     评估函数，支持多语言评估，使用 CSLS 相似度（与 main_SimpleHHEA.py 保持一致）
     
@@ -441,8 +817,11 @@ def evaluate(model, x, edge_index, dev_pairs, device, hit_k=[1, 5, 10],
         # 增量更新名称嵌入
         if data_dir is not None and language:
             try:
+                # 获取name_emb_dim（从args或默认64）
+                name_emb_dim = getattr(original_x, 'name_emb_dim', 64) if hasattr(original_x, 'name_emb_dim') else 64
                 new_name_emb = load_name_embeddings(
-                    data_dir, dim=64, model_name=name_model, language=language, remove_url_prefix=remove_url_prefix
+                    data_dir, dim=name_emb_dim, model_name=name_model, language=language, remove_url_prefix=remove_url_prefix,
+                    add_noise=add_noise, noise_ratio=noise_ratio, use_whitened_emb=getattr(args, 'use_whitened_emb', True)
                 )
                 x = torch.tensor(new_name_emb, dtype=torch.float32, device=device)
                 print(f"[评估] 已加载{language}语言嵌入，开始评估...")
@@ -460,12 +839,20 @@ def evaluate(model, x, edge_index, dev_pairs, device, hit_k=[1, 5, 10],
                 else:
                     edge_attr_eval = edge_attr
                 with torch.cuda.amp.autocast():
-                    z = model(x, edge_index, edge_attr=edge_attr_eval)
+                    # 确保时间嵌入在GPU上
+                    if use_time and ent_time_emb_tensor is not None:
+                        if not ent_time_emb_tensor.is_cuda:
+                            ent_time_emb_tensor = ent_time_emb_tensor.to(device)
+                    z = model(x, edge_index, edge_attr=edge_attr_eval, 
+                             time_emb=ent_time_emb_tensor if use_time else None,
+                             time_span_index=time_span_index if use_time else None)
             else:
                 # 如果edge_attr是FP16但模型不是混合精度，转换为FP32
                 if edge_attr is not None and isinstance(edge_attr, torch.Tensor) and edge_attr.dtype == torch.float16:
                     edge_attr = edge_attr.float()
-                z = model(x, edge_index, edge_attr=edge_attr)
+                z = model(x, edge_index, edge_attr=edge_attr,
+                         time_emb=ent_time_emb_tensor if use_time else None,
+                         time_span_index=time_span_index if use_time else None)
             z = torch.nn.functional.normalize(z, p=2, dim=1).cpu().numpy()
             
             if candidate_mode == "restricted":
@@ -535,7 +922,8 @@ def evaluate(model, x, edge_index, dev_pairs, device, hit_k=[1, 5, 10],
             if data_dir is not None:
                 try:
                     new_name_emb = load_name_embeddings(
-                        data_dir, dim=64, model_name=name_model, language=language, remove_url_prefix=remove_url_prefix
+                        data_dir, dim=name_emb_dim, model_name=name_model, language=language, remove_url_prefix=remove_url_prefix,
+                        add_noise=add_noise, noise_ratio=noise_ratio
                     )
                     x_lang = torch.tensor(new_name_emb, dtype=torch.float32, device=device)
                     print(f"[评估-{language}] 已加载{language}语言嵌入")
@@ -547,6 +935,14 @@ def evaluate(model, x, edge_index, dev_pairs, device, hit_k=[1, 5, 10],
             
             model.eval()
             with torch.no_grad():
+                # 确保时间嵌入在GPU上（如果启用）
+                eval_time_emb = None
+                if use_time and ent_time_emb_tensor is not None:
+                    if not ent_time_emb_tensor.is_cuda:
+                        eval_time_emb = ent_time_emb_tensor.to(device)
+                    else:
+                        eval_time_emb = ent_time_emb_tensor
+                
                 # 如果使用混合精度，评估时也需要使用autocast
                 if use_amp:
                     # 如果edge_attr是FP16，需要转换为FP32（评估时通常用FP32更稳定）
@@ -555,12 +951,16 @@ def evaluate(model, x, edge_index, dev_pairs, device, hit_k=[1, 5, 10],
                     else:
                         edge_attr_eval = edge_attr
                     with torch.cuda.amp.autocast():
-                        z = model(x_lang, edge_index, edge_attr=edge_attr_eval)
+                        z = model(x_lang, edge_index, edge_attr=edge_attr_eval,
+                             time_emb=eval_time_emb,
+                             time_span_index=time_span_index if use_time else None)
                 else:
                     # 如果edge_attr是FP16但模型不是混合精度，转换为FP32
                     if edge_attr is not None and isinstance(edge_attr, torch.Tensor) and edge_attr.dtype == torch.float16:
                         edge_attr = edge_attr.float()
-                    z = model(x_lang, edge_index, edge_attr=edge_attr)
+                    z = model(x_lang, edge_index, edge_attr=edge_attr,
+                             time_emb=eval_time_emb,
+                             time_span_index=time_span_index if use_time else None)
                 z = torch.nn.functional.normalize(z, p=2, dim=1).cpu().numpy()
                 L = z[dev_pairs[:, 0]]
                 R = z[dev_pairs[:, 1]]
@@ -591,11 +991,29 @@ def evaluate(model, x, edge_index, dev_pairs, device, hit_k=[1, 5, 10],
                     else:
                         edge_attr_eval = edge_attr
                     with torch.cuda.amp.autocast():
-                        z = model(original_x, edge_index, edge_attr=edge_attr_eval)
+                        # 确保时间嵌入在GPU上（如果启用）
+                        eval_time_emb_fallback = None
+                        if use_time and ent_time_emb_tensor is not None:
+                            if not ent_time_emb_tensor.is_cuda:
+                                eval_time_emb_fallback = ent_time_emb_tensor.to(device)
+                            else:
+                                eval_time_emb_fallback = ent_time_emb_tensor
+                        z = model(original_x, edge_index, edge_attr=edge_attr_eval,
+                                 time_emb=eval_time_emb_fallback if use_time else None,
+                                 time_span_index=time_span_index if use_time else None)
                 else:
                     if edge_attr is not None and isinstance(edge_attr, torch.Tensor) and edge_attr.dtype == torch.float16:
                         edge_attr = edge_attr.float()
-                    z = model(original_x, edge_index, edge_attr=edge_attr)
+                    # 确保时间嵌入在GPU上（如果启用）
+                    eval_time_emb_fallback = None
+                    if use_time and ent_time_emb_tensor is not None:
+                        if not ent_time_emb_tensor.is_cuda:
+                            eval_time_emb_fallback = ent_time_emb_tensor.to(device)
+                        else:
+                            eval_time_emb_fallback = ent_time_emb_tensor
+                    z = model(original_x, edge_index, edge_attr=edge_attr,
+                             time_emb=eval_time_emb_fallback if use_time else None,
+                             time_span_index=time_span_index if use_time else None)
                 z = torch.nn.functional.normalize(z, p=2, dim=1).cpu().numpy()
                 
                 if candidate_mode == "restricted":
@@ -697,20 +1115,26 @@ def train_loop(args):
     if args.name_model is None:
         raise ValueError("必须指定 --name_model 参数，用于加载对应模型的名称嵌入。"
                          "请使用与 process_name_embedding.py 的 --model 一致的模型名称。")
-    remove_url_prefix = getattr(args, 'remove_url_prefix', False)
+    remove_url_prefix = getattr(args, 'remove_url_prefix', True)
+    name_emb_dim = getattr(args, 'name_emb_dim', 64)  # 新增：支持不同维度的名称嵌入
+    add_noise = getattr(args, 'add_noise', False)  # 是否添加掩码噪声
+    noise_ratio = getattr(args, 'noise_ratio', 0.3)  # 噪声比例
     name_emb = load_name_embeddings(
         data_dir,
-        dim=64,
+        dim=name_emb_dim,
         model_name=args.name_model,
         language=args.name_language,
         remove_url_prefix=remove_url_prefix,
+        add_noise=add_noise,
+        noise_ratio=noise_ratio,
+        use_whitened_emb=getattr(args, 'use_whitened_emb', True),
     )
     node_size, in_dim = name_emb.shape
     
     # 是否使用关系嵌入
     use_edge_attr = getattr(args, "use_edge_attr", False)
     # 是否使用有向图（减少边数和显存占用）
-    use_directed = getattr(args, "use_directed", False)
+    use_directed = getattr(args, "use_directed", True)
     rel_emb_dict = None
     edge_attr = None
     edge_type = None
@@ -832,7 +1256,7 @@ def train_loop(args):
     device = torch.device(args.device if torch.cuda.is_available() and "cuda" in args.device else "cpu")
     
     # 显存监控
-    monitor_mem = getattr(args, "monitor_memory", False)
+    monitor_mem = getattr(args, "monitor_memory", True)
     def print_memory(msg=""):
         if monitor_mem and torch.cuda.is_available():
             allocated = torch.cuda.memory_allocated(device) / 1024**3
@@ -843,7 +1267,7 @@ def train_loop(args):
     print_memory("初始化前")
     
     # 优化：如果使用混合精度，节点特征也可以使用半精度
-    use_amp = getattr(args, "use_amp", False)
+    use_amp = getattr(args, "use_amp", True)
     x_dtype = torch.float16 if use_amp else torch.float32
     x = torch.tensor(name_emb, dtype=x_dtype, device=device)
     edge_index = edge_index.to(device)
@@ -874,6 +1298,65 @@ def train_loop(args):
                 print_memory("清理缓存后")
     
     edge_attr_dim = getattr(args, "edge_attr_dim", 32) if use_edge_attr else None
+    
+    # 时序信息融合
+    use_time = getattr(args, "use_time", False)
+    time_weight = getattr(args, "time_weight", 0.1) if use_time else 0.0
+    
+    # 检查时序模块是否可用
+    if use_time and not TIME_MODULES_AVAILABLE:
+        raise ImportError(
+            "使用时序信息融合需要 model.py 和 utils.py 中的 Time2Vec 和 load_ent_time_matrix。"
+            "请确保这些文件在 Simple-HHEA 目录中。"
+        )
+    
+    # 加载时间嵌入矩阵（如果启用）
+    ent_time_emb = None
+    time_span_index = None
+    ent_time_emb_tensor = None
+    if use_time:
+        try:
+            ent_time_emb = load_ent_time_matrix(data_dir)
+            print(f"[时序信息] 已加载时间嵌入矩阵，形状: {ent_time_emb.shape}")
+            
+            # 数值检查：确保时间嵌入不包含 NaN 或 Inf
+            if np.isnan(ent_time_emb).any():
+                nan_count = np.isnan(ent_time_emb).sum()
+                print(f"[时序信息警告] 时间嵌入矩阵包含 {nan_count} 个 NaN，将用 0 填充")
+                ent_time_emb = np.nan_to_num(ent_time_emb, nan=0.0)
+            
+            if np.isinf(ent_time_emb).any():
+                inf_count = np.isinf(ent_time_emb).sum()
+                print(f"[时序信息警告] 时间嵌入矩阵包含 {inf_count} 个 Inf，将用 0 填充")
+                ent_time_emb = np.nan_to_num(ent_time_emb, nan=0.0, posinf=0.0, neginf=0.0)
+            
+            # 限制时间嵌入的值范围，避免数值溢出
+            ent_time_emb = np.clip(ent_time_emb, -10.0, 10.0)
+            
+            # 创建时间跨度索引（用于Time2Vec）
+            time_span = 1 + 27 * 13  # 与Simple-HHEA一致
+            time_span_index = torch.arange(time_span, dtype=torch.float32, device=device).unsqueeze(1)
+            
+            # 将时间嵌入转换为张量（延迟移到GPU，在需要时再移）
+            ent_time_emb_tensor = torch.from_numpy(ent_time_emb).float()  # 先保持在CPU
+            
+            # 再次检查张量
+            if torch.isnan(ent_time_emb_tensor).any():
+                print(f"[时序信息警告] 转换后的时间嵌入张量包含 NaN，将用 0 填充")
+                ent_time_emb_tensor = torch.nan_to_num(ent_time_emb_tensor, nan=0.0)
+            
+            if torch.isinf(ent_time_emb_tensor).any():
+                print(f"[时序信息警告] 转换后的时间嵌入张量包含 Inf，将用 0 填充")
+                ent_time_emb_tensor = torch.nan_to_num(ent_time_emb_tensor, nan=0.0, posinf=0.0, neginf=0.0)
+            
+            print(f"[时序信息] 时间跨度: {time_span}, 时间权重: {time_weight}")
+            print(f"[时序信息] 时间嵌入统计: min={ent_time_emb_tensor.min().item():.4f}, max={ent_time_emb_tensor.max().item():.4f}, mean={ent_time_emb_tensor.mean().item():.4f}")
+        except Exception as e:
+            print(f"[时序信息警告] 加载时间嵌入失败: {e}，将禁用时序信息")
+            use_time = False
+            time_weight = 0.0
+    
+    fusion_type = getattr(args, 'fusion_type', 'weighted')  # 新增：特征融合方式
     model = GraphEncoder(
         conv_type=args.conv_type,
         in_dim=in_dim,
@@ -886,6 +1369,9 @@ def train_loop(args):
         gate_hidden_dim=getattr(args, "gate_hidden_dim", None),
         use_edge_attr=use_edge_attr,
         edge_attr_dim=edge_attr_dim,
+        use_time=use_time,
+        time_weight=time_weight,
+        fusion_type=fusion_type,  # 新增：传递融合方式
     ).to(device)
     print_memory("加载模型后")
     
@@ -911,7 +1397,7 @@ def train_loop(args):
     
     # Checkpoint保存相关
     checkpoint_dir = getattr(args, 'checkpoint_dir', None)
-    save_checkpoint = getattr(args, 'save_checkpoint', False)
+    save_checkpoint = getattr(args, 'save_checkpoint', True)
     checkpoint_interval = getattr(args, 'checkpoint_interval', 10)  # 每N个epoch保存一次
     
     if save_checkpoint and checkpoint_dir:
@@ -939,34 +1425,128 @@ def train_loop(args):
             if step % 10 == 0 and torch.cuda.is_available():
                 torch.cuda.empty_cache()
             
+            # 确保时间嵌入在GPU上（如果启用）
+            if use_time and ent_time_emb_tensor is not None:
+                if not ent_time_emb_tensor.is_cuda:
+                    ent_time_emb_tensor = ent_time_emb_tensor.to(device)
+            
+            # 获取损失函数类型
+            loss_type = getattr(args, 'loss_type', 'infonce')
+            
             # 使用混合精度训练
             if use_amp:
                 with torch.cuda.amp.autocast():
-                    z = model(x, edge_index, edge_attr=edge_attr)
+                    z = model(x, edge_index, edge_attr=edge_attr,
+                             time_emb=ent_time_emb_tensor if use_time else None,
+                             time_span_index=time_span_index if use_time else None)
                     l_vec = z[l_idx]
                     r_vec = z[r_idx]
-                    # 立即释放完整的z，只保留batch中的向量
+                    
+                    # 根据损失函数类型计算损失
+                    if loss_type == "triplet":
+                        # Triplet loss需要负样本：从batch中随机选择负样本
+                        batch_size = len(batch)
+                        # 为每个样本选择负样本（不能是正样本）
+                        fl_idx = torch.randint(0, len(z), (batch_size,), device=device)
+                        fr_idx = torch.randint(0, len(z), (batch_size,), device=device)
+                        # 确保负样本不是正样本
+                        fl_idx = torch.where(fl_idx == l_idx, (fl_idx + 1) % len(z), fl_idx)
+                        fr_idx = torch.where(fr_idx == r_idx, (fr_idx + 1) % len(z), fr_idx)
+                        fl_vec = z[fl_idx]
+                        fr_vec = z[fr_idx]
+                        del z
+                        gamma = getattr(args, 'gamma', 1.0)
+                        loss = triplet_loss(l_vec, r_vec, fl_vec, fr_vec, gamma=gamma)
+                    elif loss_type == "soft_infonce":
+                        # Soft-InfoNCE需要先验相似度（使用名称嵌入的相似度）
+                        del z
+                        with torch.no_grad():
+                            # 使用名称嵌入计算先验相似度
+                            l_name = x[l_idx]
+                            r_name = x[r_idx]
+                            l_name_norm = torch.nn.functional.normalize(l_name, p=2, dim=1)
+                            r_name_norm = torch.nn.functional.normalize(r_name, p=2, dim=1)
+                            prior_sim = torch.mm(l_name_norm, r_name_norm.t()).detach()
+                        soft_weight_alpha = getattr(args, 'soft_weight_alpha', 1.3)
+                        soft_weight_beta = getattr(args, 'soft_weight_beta', 0.7)
+                        loss = soft_infonce_loss(l_vec, r_vec, tau=args.tau, 
+                                                prior_sim=prior_sim,
+                                                soft_weight_alpha=soft_weight_alpha,
+                                                soft_weight_beta=soft_weight_beta)
+                    else:
+                        # 默认使用InfoNCE
                     del z
                     loss = infonce_loss(l_vec, r_vec, tau=args.tau)
+                    
                     loss = loss / gradient_accumulation_steps
                 
                 scaler.scale(loss).backward()
             else:
-                z = model(x, edge_index, edge_attr=edge_attr)
+                z = model(x, edge_index, edge_attr=edge_attr,
+                         time_emb=ent_time_emb_tensor if use_time else None,
+                         time_span_index=time_span_index if use_time else None)
                 l_vec = z[l_idx]
                 r_vec = z[r_idx]
-                # 立即释放完整的z，只保留batch中的向量
+                
+                # 根据损失函数类型计算损失
+                if loss_type == "triplet":
+                    # Triplet loss需要负样本
+                    batch_size = len(batch)
+                    fl_idx = torch.randint(0, len(z), (batch_size,), device=device)
+                    fr_idx = torch.randint(0, len(z), (batch_size,), device=device)
+                    fl_idx = torch.where(fl_idx == l_idx, (fl_idx + 1) % len(z), fl_idx)
+                    fr_idx = torch.where(fr_idx == r_idx, (fr_idx + 1) % len(z), fr_idx)
+                    fl_vec = z[fl_idx]
+                    fr_vec = z[fr_idx]
+                    del z
+                    gamma = getattr(args, 'gamma', 1.0)
+                    loss = triplet_loss(l_vec, r_vec, fl_vec, fr_vec, gamma=gamma)
+                elif loss_type == "soft_infonce":
+                    # Soft-InfoNCE需要先验相似度
+                    del z
+                    with torch.no_grad():
+                        l_name = x[l_idx]
+                        r_name = x[r_idx]
+                        l_name_norm = torch.nn.functional.normalize(l_name, p=2, dim=1)
+                        r_name_norm = torch.nn.functional.normalize(r_name, p=2, dim=1)
+                        prior_sim = torch.mm(l_name_norm, r_name_norm.t()).detach()
+                    soft_weight_alpha = getattr(args, 'soft_weight_alpha', 1.3)
+                    soft_weight_beta = getattr(args, 'soft_weight_beta', 0.7)
+                    loss = soft_infonce_loss(l_vec, r_vec, tau=args.tau,
+                                            prior_sim=prior_sim,
+                                            soft_weight_alpha=soft_weight_alpha,
+                                            soft_weight_beta=soft_weight_beta)
+                else:
+                    # 默认使用InfoNCE
                 del z
                 loss = infonce_loss(l_vec, r_vec, tau=args.tau)
+                
                 loss = loss / gradient_accumulation_steps
                 loss.backward()
             
+            # 检查 loss 是否为 NaN 或 Inf
+            loss_value = loss.item() * gradient_accumulation_steps
+            if not (np.isfinite(loss_value)):
+                print(f"[错误] Step {step}: loss 为 NaN 或 Inf: {loss_value}")
+                print(f"  - l_vec 统计: min={l_vec.min().item():.4f}, max={l_vec.max().item():.4f}, mean={l_vec.mean().item():.4f}")
+                print(f"  - r_vec 统计: min={r_vec.min().item():.4f}, max={r_vec.max().item():.4f}, mean={r_vec.mean().item():.4f}")
+                if use_time:
+                    print(f"  - 时间嵌入统计: min={ent_time_emb_tensor.min().item():.4f}, max={ent_time_emb_tensor.max().item():.4f}")
+                # 跳过这个 batch，不更新参数
+                del loss, l_vec, r_vec
+                continue
+            
             # 每 accumulation_steps 步或最后一步才更新
             if (step + 1) % gradient_accumulation_steps == 0 or (step + 1) == steps_per_epoch:
+                # 梯度裁剪：防止梯度爆炸
                 if use_amp:
+                    # 对于混合精度，需要先 unscale
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     scaler.step(optimizer)
                     scaler.update()
                 else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
                 optimizer.zero_grad()
                 # 更新后清理缓存
@@ -974,7 +1554,6 @@ def train_loop(args):
                     torch.cuda.empty_cache()
             
             # 记录loss值后释放loss张量
-            loss_value = loss.item() * gradient_accumulation_steps
             del loss, l_vec, r_vec
             losses.append(loss_value)  # 记录原始loss值
             
@@ -987,7 +1566,7 @@ def train_loop(args):
         _append_jsonl(loss_log_path, {"epoch": epoch + 1, "loss": avg_loss})
 
         if (not args.no_eval) and ((epoch + 1) % args.eval_interval == 0):
-            remove_url_prefix = getattr(args, 'remove_url_prefix', False)
+            remove_url_prefix = getattr(args, 'remove_url_prefix', True)
             candidate_mode = getattr(args, 'candidate_mode', 'restricted')
             csls = getattr(args, 'csls', 10)  # 默认 CSLS k=10，与 main_SimpleHHEA.py 一致
             num_threads = getattr(args, 'num_threads', 1)  # 默认单线程
@@ -1002,7 +1581,13 @@ def train_loop(args):
                               candidate_mode=candidate_mode,
                               num_ent_kg1=num_ent_kg1,
                               csls=csls,
-                              num_threads=num_threads)
+                              num_threads=num_threads,
+                              use_time=use_time,
+                              ent_time_emb_tensor=ent_time_emb_tensor,
+                              time_span_index=time_span_index,
+                              name_emb_dim=name_emb_dim,
+                              add_noise=add_noise,
+                              noise_ratio=noise_ratio)
             if mrr > best_mrr:
                 best_mrr = mrr
                 best_epoch = epoch + 1
@@ -1068,7 +1653,13 @@ def train_loop(args):
             edge_attr_export = None
         
         # 使用 float32 进行导出（更稳定，避免 dtype 不匹配）
-        z = model(x_export, edge_index, edge_attr=edge_attr_export).cpu().numpy()
+        # 准备时间嵌入（如果启用）
+        ent_time_emb_export = None
+        if use_time and ent_time_emb is not None:
+            ent_time_emb_export = torch.from_numpy(ent_time_emb).float().to(device)
+        z = model(x_export, edge_index, edge_attr=edge_attr_export,
+                 time_emb=ent_time_emb_export,
+                 time_span_index=time_span_index if use_time else None).cpu().numpy()
     np.savetxt(out_path, z, fmt="%.6f")
     print(f"Saved semantic structure embedding to {out_path}, shape={z.shape}")
     if best_epoch > 0:
@@ -1101,25 +1692,27 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Train GAT-based semantic structure embeddings with InfoNCE. "
-            "默认配置等价于：conv-gatv2_lr0p001_bs1024_do0p1_wd0p0001_heads2_hop1"
+            "默认配置：conv-transformer, epochs=40, lr=0.001, bs=256, wd=0.0, heads=2, hop=1, "
+            "self_loop=True, use_amp=True, use_directed=True, gradient_accumulation_steps=16, "
+            "monitor_memory=True, save_checkpoint=True, remove_url_prefix=True"
         )
     )
     parser.add_argument("--data", type=str, required=True, help="Dataset name under data/ directory, e.g., icews_wiki")
     parser.add_argument("--device", type=str, default="cuda:0", help="Device to use, e.g., cuda:0 or cpu")
-    parser.add_argument("--epochs", type=int, default=100, help="Training epochs")
+    parser.add_argument("--epochs", type=int, default=40, help="Training epochs (default: 40)")
     # 默认学习率与最优组合一致：lr=0.001
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate (default: 0.001)")
-    # 默认 weight decay 与最优组合一致：wd=0.0001
-    parser.add_argument("--wd", type=float, default=1e-4, help="Weight decay (default: 0.0001)")
-    # 默认 batch size 与最优组合一致：bs=1024
-    parser.add_argument("--batch_size", type=int, default=1024, help="Batch size (pairs, default: 1024)")
+    # 默认 weight decay：wd=0.0
+    parser.add_argument("--wd", type=float, default=0.0, help="Weight decay (default: 0.0)")
+    # 默认 batch size：bs=256
+    parser.add_argument("--batch_size", type=int, default=256, help="Batch size (pairs, default: 256)")
     parser.add_argument("--tau", type=float, default=0.07, help="Temperature for InfoNCE")
     parser.add_argument(
         "--conv_type",
         type=str,
-        default="gatv2",
+        default="transformer",
         choices=["gat", "gatv2", "transformer", "gated"],
-        help="Graph encoder type: default gatv2 (best in grid search), or gat / transformer / gated (GatedGraphConv)",
+        help="Graph encoder type: default transformer, or gat / gatv2 / gated (GatedGraphConv)",
     )
     # 默认 attention heads 与最优组合一致：heads=2
     parser.add_argument("--heads", type=int, default=2, help="Number of attention heads (ignored for gated, default: 2)")
@@ -1139,7 +1732,8 @@ def main():
     )
     # 默认 hop 数与最优组合一致：neighbor_hops=1
     parser.add_argument("--neighbor_hops", type=int, default=1, help="Use k-hop neighbors when building the graph (default: 1).")
-    parser.add_argument("--self_loop", action="store_true", help="Add self-loops")
+    parser.add_argument("--self_loop", action="store_true", default=True, help="Add self-loops (default: True)")
+    parser.add_argument("--no_self_loop", dest="self_loop", action="store_false", help="Disable self-loops")
     parser.add_argument("--no_residual", action="store_true", help="Disable residual connection")
     parser.add_argument("--eval_interval", type=int, default=5, help="Evaluate every N epochs")
     parser.add_argument("--no_eval", action="store_true", help="Disable dev evaluation")
@@ -1156,9 +1750,28 @@ def main():
         help="名称嵌入的语言后缀（与 process_name_embedding.py 的 --language 一致），默认 en。",
     )
     parser.add_argument(
+        "--use_whitened_emb",
+        action="store_true",
+        default=True,
+        help="使用白化降维后的名称嵌入（64维，经过PCA白化+标准化）。默认: True",
+    )
+    parser.add_argument(
+        "--no_whitened_emb",
+        dest="use_whitened_emb",
+        action="store_false",
+        help="不使用白化降维，直接使用原始768维名称嵌入",
+    )
+    parser.add_argument(
         "--remove_url_prefix",
         action="store_true",
-        help="使用去除URL前缀的名称嵌入（与 process_name_embedding.py 的 --remove_url_prefix 一致）",
+        default=True,
+        help="使用去除URL前缀的名称嵌入（与 process_name_embedding.py 的 --remove_url_prefix 一致）。默认: True",
+    )
+    parser.add_argument(
+        "--no_remove_url_prefix",
+        dest="remove_url_prefix",
+        action="store_false",
+        help="不使用去除URL前缀的名称嵌入",
     )
     parser.add_argument("--sup_only", action="store_true", help="Use only original sup_pairs without expansion (default: expand to node_size like Simple-HHEA).")
     parser.add_argument("--eval_languages", type=str, default="en",
@@ -1183,28 +1796,56 @@ def main():
     parser.add_argument(
         "--gradient_accumulation_steps",
         type=int,
-        default=1,
-        help="梯度累积步数。当使用边嵌入导致显存不足时，可以增大此值（如2或4）来减少显存占用，但会增加训练时间。",
+        default=16,
+        help="梯度累积步数。当使用边嵌入导致显存不足时，可以增大此值（如2或4）来减少显存占用，但会增加训练时间。默认: 16",
     )
     parser.add_argument(
         "--monitor_memory",
         action="store_true",
-        help="监控GPU显存使用情况（会在关键步骤打印显存占用）。",
+        default=True,
+        help="监控GPU显存使用情况（会在关键步骤打印显存占用）。默认: True",
+    )
+    parser.add_argument(
+        "--no_monitor_memory",
+        dest="monitor_memory",
+        action="store_false",
+        help="禁用GPU显存监控",
     )
     parser.add_argument(
         "--use_directed",
         action="store_true",
-        help="使用有向图（只存储原始方向），可以减少约一半的边数和显存占用。默认使用无向图（存储双向边）。",
+        default=True,
+        help="使用有向图（只存储原始方向），可以减少约一半的边数和显存占用。默认: True",
+    )
+    parser.add_argument(
+        "--no_use_directed",
+        dest="use_directed",
+        action="store_false",
+        help="使用无向图（存储双向边）",
     )
     parser.add_argument(
         "--use_amp",
         action="store_true",
-        help="启用混合精度训练 (FP16)，可以显著减少显存占用（约50%），但可能略微影响数值精度。",
+        default=True,
+        help="启用混合精度训练 (FP16)，可以显著减少显存占用（约50%），但可能略微影响数值精度。默认: True",
+    )
+    parser.add_argument(
+        "--no_use_amp",
+        dest="use_amp",
+        action="store_false",
+        help="禁用混合精度训练",
     )
     parser.add_argument(
         "--save_checkpoint",
         action="store_true",
-        help="训练时保存checkpoint（最佳模型 + 定期保存）",
+        default=True,
+        help="训练时保存checkpoint（最佳模型 + 定期保存）。默认: True",
+    )
+    parser.add_argument(
+        "--no_save_checkpoint",
+        dest="save_checkpoint",
+        action="store_false",
+        help="不保存checkpoint",
     )
     parser.add_argument(
         "--checkpoint_dir",
@@ -1238,6 +1879,71 @@ def main():
         type=int,
         default=1,
         help="评估时使用的线程数（默认: 1）。可以设置为更大的值以加速评估。",
+    )
+    # 时序信息融合参数
+    parser.add_argument(
+        "--use_time",
+        action="store_true",
+        help="启用时序信息融合。在GraphEncoder输出后融合时序特征。",
+    )
+    parser.add_argument(
+        "--time_weight",
+        type=float,
+        default=0.1,
+        help="时序特征权重（默认: 0.1）。控制时序特征在最终输出中的影响程度。仅在 --use_time 启用时使用。",
+    )
+    # 新增：实验2 - name_emb降维
+    parser.add_argument(
+        "--name_emb_dim",
+        type=int,
+        default=64,
+        help="名称嵌入维度（默认: 64）。用于加载不同维度的名称嵌入文件。",
+    )
+    # 新增：实验3 - 特征融合方式
+    parser.add_argument(
+        "--fusion_type",
+        type=str,
+        default="weighted",
+        choices=["weighted", "gated", "concat"],
+        help="特征融合方式（默认: weighted）。weighted: 加权融合, gated: 门控融合, concat: 拼接融合。仅在 --use_time 启用时使用。",
+    )
+    # 新增：实验4 - 损失函数类型
+    parser.add_argument(
+        "--loss_type",
+        type=str,
+        default="infonce",
+        choices=["infonce", "soft_infonce", "triplet"],
+        help="损失函数类型（默认: infonce）。infonce: InfoNCE损失, soft_infonce: Soft-InfoNCE损失, triplet: Triplet损失。",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=1.0,
+        help="Triplet loss的margin参数（默认: 1.0）。仅在 --loss_type triplet 时使用。",
+    )
+    parser.add_argument(
+        "--soft_weight_alpha",
+        type=float,
+        default=1.3,
+        help="Soft-InfoNCE权重计算超参数α（默认: 1.3）。仅在 --loss_type soft_infonce 时使用。",
+    )
+    parser.add_argument(
+        "--soft_weight_beta",
+        type=float,
+        default=0.7,
+        help="Soft-InfoNCE权重计算超参数β（默认: 0.7）。仅在 --loss_type soft_infonce 时使用。",
+    )
+    # 掩码噪声参数（与 main_SimpleHHEA.py 保持一致）
+    parser.add_argument(
+        "--add_noise",
+        action="store_true",
+        help="对名称嵌入添加掩码噪声（用于消融实验）。随机将部分维度置为0，测试模型在名称信息部分缺失时的表现。",
+    )
+    parser.add_argument(
+        "--noise_ratio",
+        type=float,
+        default=0.3,
+        help="掩码噪声比例（默认: 0.3）。表示要掩码的维度比例，范围[0,1]。仅在 --add_noise 启用时使用。",
     )
     args = parser.parse_args()
     
